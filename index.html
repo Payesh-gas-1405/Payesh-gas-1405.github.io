@@ -205,7 +205,7 @@ td.st-absent{color:var(--bad);font-weight:700}
 <script>
 /* ---------- roster preload (stays null in the published page; the roster lives in the store) ---------- */
 const PRELOAD = null;
-const APP_VERSION = '21';
+const APP_VERSION = '22';
 
 /* ---------- small helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -244,6 +244,13 @@ function parseWorkbook(sheets) {
     let id = ok ? phone : 'n:' + name;
     if (people[id]) {
       if (people[id].name !== name) id = id + ':' + name;
+      else if (people[id].group !== g || people[id].col !== col) {
+        // the same person in another group/column: keep a separate slot record (own group, column and region)
+        const prev = people[id];
+        warnings.push(`${name} در چند جایگاه آمده است (${GROUP_LABEL(prev.group)}، ${COL_LABEL(prev.col)} و ${GROUP_LABEL(g)}، ${COL_LABEL(col)}).`);
+        id = id + '@' + g + '.' + col;
+        while (people[id]) id += '+';
+      }
       else { warnings.push(`${name} در ${GROUP_LABEL(g)} دوبار آمده است.`); return id; }
     }
     if (!ok) warnings.push(`شماره تلفن «${name}» (${GROUP_LABEL(g)}، ${COL_LABEL(col)}) نامعتبر است: ${phone || 'خالی'}`);
@@ -272,37 +279,25 @@ function parseWorkbook(sheets) {
       if (!r) continue;
       const a = addPerson(r[1], r[2], r[3], r[4], r[5], g, 1);
       const b = addPerson(r[7], r[8], r[9], r[10], r[11], g, 2);
-      if (a || b) grp.rows.push({ c1: a, c2: b });
+      const ra = numOr(r[5]), rb = numOr(r[11]);
+      if (a || b || ra != null || rb != null) grp.rows.push({ c1: a, c2: b, r1: a ? (people[a]?.region ?? ra) : ra, r2: b ? (people[b]?.region ?? rb) : rb });
       if (fa(r[13])) drivers.push({ name: fa(r[13]), phone: normPhone(r[14]).ok ? normPhone(r[14]).phone : '' });
     }
     groups.push(grp);
   }
   groups.sort((x, y) => x.no - y.no);
   schedule.sort((x, y) => x.date.localeCompare(y.date));
-  // standard quota: most common count of each region across all group-columns
-  const tallies = {};
+  // daily need per group-column: how many people the column sends from each monitored region (vacant rows count too)
+  const quotaBy = {}, quota = {};
   for (const grp of groups) for (const col of [1, 2]) {
     const c = {};
-    for (const r of grp.rows) { const p = people[r['c' + col]]; if (p && p.region != null) c[p.region] = (c[p.region] || 0) + 1; }
-    for (const [reg, n] of Object.entries(c)) (tallies[reg] ||= []).push(n);
-  }
-  const quota = {};
-  for (const [reg, arr] of Object.entries(tallies)) {
-    const freq = {}; arr.forEach(n => freq[n] = (freq[n] || 0) + 1);
-    quota[reg] = +Object.entries(freq).sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0];
-  }
-  // gaps against the standard quota
-  for (const grp of groups) for (const col of [1, 2]) {
-    const c = {};
-    for (const r of grp.rows) { const p = people[r['c' + col]]; if (p && p.region != null) c[p.region] = (c[p.region] || 0) + 1; }
-    for (const [reg, q] of Object.entries(quota)) {
-      const n = c[reg] || 0;
-      if (n < q) warnings.push(`${grp.name}، ${COL_LABEL(col)}: منطقه ${reg} ${q - n} نفر کم دارد.`);
-      if (n > q) warnings.push(`${grp.name}، ${COL_LABEL(col)}: منطقه ${reg} ${n - q} نفر اضافه دارد.`);
-    }
+    for (const r of grp.rows) { const reg = r['r' + col] ?? people[r['c' + col]]?.region; if (reg != null) c[reg] = (c[reg] || 0) + 1; }
+    quotaBy[grp.no + ':' + col] = c;
+    for (const [reg, n] of Object.entries(c)) quota[reg] = Math.max(quota[reg] || 0, n);
+    for (const r of grp.rows) if (!r['c' + col] && r['r' + col] != null) warnings.push(`${grp.name}، ${COL_LABEL(col)}: یک جای خالی در منطقه ${r['r' + col]} (ردیف بدون نام).`);
   }
   if (!groups.length) throw new Error('هیچ برگه‌ی گروهی در فایل پیدا نشد.');
-  return { groups, people, schedule, quota, warnings, drivers, importedAt: Date.now() };
+  return { groups, people, schedule, quota, quotaBy, warnings, drivers, importedAt: Date.now() };
 }
 
 /* ---------- column rotation ---------- */
@@ -431,13 +426,16 @@ function coverMap(assigns) {
 }
 const effStatus = (a, cov) => a.status === 'absent' && cov.has(a.pid) ? 'covered' : a.status;
 const activeCount = (assigns, region) => assigns.filter(a => a.region === region && a.status !== 'absent').length;
-function regionList() { return Object.keys(S.roster.quota).map(Number).sort((a, b) => a - b); }
+const quotaFor = (g, col) => S.roster.quotaBy?.[g + ':' + col] || S.roster.quota;
+const dayQuota = dv => quotaFor(dv.sc.group, dv.col);
+function regionList(q) { return Object.keys(q || S.roster.quota).map(Number).sort((a, b) => a - b); }
 
 async function saveDay(date, dv, extra = {}) {
   const rec = { date, group: dv.sc.group, col: dv.col, assigns: dv.assigns, note: dv.note, colOverride: S.days[date]?.colOverride || null, taxi: S.days[date]?.taxi || null, updatedAt: Date.now(), ...extra };
   // final guard: never store a day that exceeds a region's quota
-  for (const reg of regionList()) {
-    if (activeCount(rec.assigns, reg) > S.roster.quota[reg]) { toast(`ثبت نشد: منطقه ${fd(reg)} بیش از ${fd(S.roster.quota[reg])} نفر دارد.`, true); return false; }
+  const dq = dayQuota(dv);
+  for (const reg of regionList(dq)) {
+    if (activeCount(rec.assigns, reg) > dq[reg]) { toast(`ثبت نشد: منطقه ${fd(reg)} بیش از ${fd(dq[reg])} نفر دارد.`, true); return false; }
   }
   const prev = S.days[date];
   S.days[date] = rec;
@@ -558,7 +556,8 @@ function viewDay() {
   const went = dv.assigns.filter(a => a.status === 'went').length;
   const dcov = coverMap(dv.assigns);
   const absent = dv.assigns.filter(a => effStatus(a, dcov) === 'absent').length;
-  const need = regionList().reduce((t, r) => t + S.roster.quota[r], 0);
+  const dq = dayQuota(dv);
+  const need = regionList(dq).reduce((t, r) => t + dq[r], 0);
   const active = dv.assigns.filter(a => a.status !== 'absent').length;
   const open = need - active;
   const ov = S.days[S.date]?.colOverride;
@@ -581,8 +580,8 @@ function viewDay() {
       <div><b style="color:var(--bad)">${fd(absent)}</b><span>نرفته</span></div>
       <div><b style="color:var(--warn)">${fd(Math.max(0, open))}</b><span>جای خالی</span></div>
       <div><b>${fd(need)}</b><span>نیاز روز</span></div></div>`;
-  const blocks = regionList().map(reg => {
-    const q = S.roster.quota[reg];
+  const blocks = regionList(dq).map(reg => {
+    const q = dq[reg];
     const list = dv.assigns.map((a, i) => ({ a, i })).filter(x => x.a.region === reg);
     const act = activeCount(dv.assigns, reg);
     const state = act >= q ? 'full' : 'open';
@@ -590,7 +589,7 @@ function viewDay() {
     const slots = Array.from({ length: Math.max(0, q - act) }, () => `<div class="slot"><span class="grow small">یک جای خالی در منطقه ${fd(reg)}</span><button class="btn" data-act="add-sub" data-reg="${reg}">+ جایگزین</button></div>`).join('');
     return `<section class="region ${state}" data-reg="${reg}"><div class="rhead"><h3>منطقه ${fd(reg)}</h3><span class="quota ${state} num">${fd(act)} از ${fd(q)}</span></div>${ppl}${slots}</section>`;
   }).join('');
-  const stray = dv.assigns.map((a, i) => ({ a, i })).filter(x => !(x.a.region in S.roster.quota));
+  const stray = dv.assigns.map((a, i) => ({ a, i })).filter(x => !(x.a.region in dq));
   const strayBlock = stray.length ? `<section class="region"><div class="rhead"><h3>بدون منطقه‌ی معتبر</h3></div>${stray.map(({ a, i }) => personRow(a, i)).join('')}</section>` : '';
   const tx = S.days[S.date]?.taxi;
   const pc = packOn() ? packCounts(dv) : null;
@@ -849,7 +848,7 @@ function setPeriod(k) {
   S.rep.from = ds.length ? ds[0].date : a; S.rep.to = ds.length ? ds.at(-1).date : b;
 }
 const liveDay = date => { const d = S.days[date]; return d && d.assigns?.length && d.col === S.colMap[date] && d.group === schedFor(date)?.group ? d : null; };
-const dayNeed = () => regionList().reduce((t, r) => t + S.roster.quota[r], 0);
+const dayNeed = sc => { const q = quotaFor(sc.group, S.colMap[sc.date] || 1); return regionList(q).reduce((t, r) => t + q[r], 0); };
 function periodStats(keyOf) {
   const t0 = todayJalali() || '9999';
   const out = {};
@@ -860,7 +859,7 @@ function periodStats(keyOf) {
     if (S.rep.grp && sc.group !== +S.rep.grp) continue;
     const k = keyOf(sc);
     const o = out[k] ||= { key: k, days: 0, reported: 0, missing: [], went: 0, absent: 0, open: 0, need: 0 };
-    o.days++; o.need += dayNeed();
+    o.days++; o.need += dayNeed(sc);
     const d = liveDay(sc.date);
     if (!d) { o.missing.push(sc.date); continue; }
     o.reported++;
@@ -1204,7 +1203,7 @@ function pubLine() {
 function rosterForGroup(g) {
   const R = S.roster, grp = R.groups.find(x => x.no === g);
   const people = {}; for (const p of Object.values(R.people)) if (p.group === g && !p.archived) people[p.id] = p;
-  return { groups: [grp], groupNos: R.groups.map(x => x.no), people, schedule: R.schedule.filter(s => s.group === g), quota: R.quota, warnings: R.warnings.filter(w => w.includes(GROUP_LABEL(g))), drivers: [], importedAt: Date.now(), lockedGroup: g };
+  return { groups: [grp], groupNos: R.groups.map(x => x.no), people, schedule: R.schedule.filter(s => s.group === g), quota: R.quota, quotaBy: R.quotaBy, warnings: R.warnings.filter(w => w.includes(GROUP_LABEL(g))), drivers: [], importedAt: Date.now(), lockedGroup: g };
 }
 async function makeLeaderPack(g) {
   if (!g) return;
@@ -1312,7 +1311,7 @@ function viewData() {
   const r = S.roster;
   const pv = S.importPreview;
   const info = r ? `<div class="card"><h2>فهرست فعلی</h2><div class="daymeta"><span class="pill">${fd(r.groups.length)} گروه</span><span class="pill">${fd(Object.keys(r.people).length)} نفر</span><span class="pill">${fd(r.schedule.length)} روز در برنامه</span><span class="pill">${fd(r.schedule[0]?.date)} تا ${fd(r.schedule.at(-1)?.date)}</span></div>
-     <h3>نیاز هر منطقه در هر روز (یک ستون)</h3><div class="daymeta">${regionList().map(g => `<span class="pill">منطقه ${fd(g)}: ${fd(r.quota[g])} نفر</span>`).join('')}<span class="pill acc">جمع: ${fd(regionList().reduce((t, g) => t + r.quota[g], 0))}</span></div>
+     <h3>نیاز هر منطقه در هر روز (به تفکیک گروه و ستون)</h3>${r.groups.map(g => [1, 2].map(c => { const q = (r.quotaBy || {})[g.no + ':' + c] || r.quota; return `<div class="row"><span class="grow small">${g.name} · ${COL_LABEL(c)}</span><span class="small num">${regionList(q).map(x => `${fd(x)}: ${fd(q[x])}`).join(' · ')}</span><span class="pill acc">${fd(regionList(q).reduce((t, x) => t + q[x], 0))}</span></div>`; }).join('')).join('')}
      ${r.warnings.length ? `<h3>موارد نیازمند بررسی در فایل</h3><ul class="warnlist">${r.warnings.map(w => `<li>${esc(fd(w))}</li>`).join('')}</ul>` : ''}</div>
      <div class="card"><h2>ستون شروع هر گروه</h2><p class="small muted" style="margin:0">در اولین نوبت هر گروه کدام ستون می‌رود؟ نوبت‌های بعدی خودکار یکی‌درمیان می‌شوند (اول، دوم، اول، …) تا پایان برنامه.</p>
      ${r.groups.map(g => `<div class="row"><span class="grow">${g.name}${g.leader ? ` <span class="small muted">· ${esc(g.leader)}</span>` : ''}</span><div class="seg"><button class="${(S.settings.startCol[g.no] || 1) === 1 ? 'on planned' : ''}" data-act="startcol" data-g="${g.no}" data-c="1">اول</button><button class="${S.settings.startCol[g.no] === 2 ? 'on planned' : ''}" data-act="startcol" data-g="${g.no}" data-c="2">دوم</button></div></div>`).join('')}</div>` :
@@ -1579,9 +1578,10 @@ async function exportRequests() {
   const cap = [];
   for (const g of S.roster.groups) for (const col of [1, 2]) {
     const ppl = Object.values(S.roster.people).filter(p => !p.archived && p.group === g.no && p.col === col);
-    for (const reg of regionList()) {
+    const qq = quotaFor(g.no, col);
+    for (const reg of regionList(qq)) {
       const here = ppl.filter(p => p.region === reg);
-      cap.push({ 'گروه': g.name, 'ستون': COL_LABEL(col), 'منطقه‌ی پایش': reg, 'نیاز': S.roster.quota[reg], 'تعداد فعلی': here.length, 'کمبود / مازاد': here.length - S.roster.quota[reg], 'نفرات': here.map(p => p.name).join('، ') });
+      cap.push({ 'گروه': g.name, 'ستون': COL_LABEL(col), 'منطقه‌ی پایش': reg, 'نیاز': qq[reg], 'تعداد فعلی': here.length, 'کمبود / مازاد': here.length - qq[reg], 'نفرات': here.map(p => p.name).join('، ') });
     }
   }
   const cs = XLSX.utils.json_to_sheet(cap.length ? cap : [{ 'گروه': '' }]); cs['!cols'] = [{ wch: 11 }, { wch: 9 }, { wch: 11 }, { wch: 6 }, { wch: 10 }, { wch: 12 }, { wch: 60 }];
@@ -1636,15 +1636,16 @@ function openPicker(reg) {
 }
 
 /* ---------- actions (quota is enforced here, before anything is stored) ---------- */
-function quotaMsg(reg) {
-  return `ظرفیت منطقه ${fd(reg)} پر است: این منطقه فقط ${fd(S.roster.quota[reg])} نفر نیاز دارد. اول یکی از نفرات فعلی را «نرفت» بزنید.`;
+function quotaMsg(reg, dq) {
+  return `ظرفیت منطقه ${fd(reg)} پر است: این منطقه فقط ${fd((dq || S.roster.quota)[reg])} نفر نیاز دارد. اول یکی از نفرات فعلی را «نرفت» بزنید.`;
 }
 async function addSub(reg, pid) {
   const dv = dayView(S.date);
   if (dv.assigns.some(a => a.pid === pid)) { toast('این نفر همین حالا در این روز ثبت شده است.', true); return false; }
   const cand = person(pid);
   if (!subAllowed(cand, dv.sc, dv.col, reg)) { toast(`از ${GROUP_LABEL(dv.sc.group)} فقط نفر ${COL_LABEL(3 - dv.col)} که پایش منطقه ${fd(reg)} است جایگزین می‌شود؛ ${cand?.name || 'این نفر'} ${cand?.col === dv.col ? 'در همین ستون است' : 'پایش منطقه‌ی دیگری است'}.`, true); return false; }
-  if (activeCount(dv.assigns, reg) >= S.roster.quota[reg]) { toast(quotaMsg(reg), true); return false; }
+  const dq = dayQuota(dv);
+  if (activeCount(dv.assigns, reg) >= (dq[reg] ?? 0)) { toast(quotaMsg(reg, dq), true); return false; }
   const cov0 = coverMap(dv.assigns);
   const forWhom = dv.assigns.find(a => a.region === reg && a.status === 'absent' && !a.sub && !cov0.has(a.pid))?.pid || null;
   const assigns = [...dv.assigns, { pid, region: reg, status: 'planned', reason: '', sub: true, for: forWhom }];
@@ -1654,8 +1655,8 @@ async function addSub(reg, pid) {
 async function setStatus(i, s) {
   const dv = dayView(S.date); const a = dv.assigns[i];
   let next = a.status === s ? 'planned' : s;   // tapping the active state clears it
-  if (a.status === 'absent' && next !== 'absent' && activeCount(dv.assigns, a.region) >= S.roster.quota[a.region]) {
-    return toast(`${person(a.pid)?.name} را نمی‌توان برگرداند. ${quotaMsg(a.region)}`, true);
+  if (a.status === 'absent' && next !== 'absent' && activeCount(dv.assigns, a.region) >= (dayQuota(dv)[a.region] ?? 0)) {
+    return toast(`${person(a.pid)?.name} را نمی‌توان برگرداند. ${quotaMsg(a.region, dayQuota(dv))}`, true);
   }
   const assigns = dv.assigns.map((x, j) => j === i ? { ...x, status: next, reason: next === 'absent' ? x.reason : '' } : x);
   if (await saveDay(S.date, { ...dv, assigns })) render();
