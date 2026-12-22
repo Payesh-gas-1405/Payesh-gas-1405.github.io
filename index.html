@@ -205,7 +205,7 @@ td.st-absent{color:var(--bad);font-weight:700}
 <script>
 /* ---------- roster preload (stays null in the published page; the roster lives in the store) ---------- */
 const PRELOAD = null;
-const APP_VERSION = '22';
+const APP_VERSION = '23';
 
 /* ---------- small helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -947,7 +947,7 @@ function exchangeHtml() {
 }
 /* ---------- supervisor (ناظر): receives reports and summarises; access can be withdrawn by the system admin ---------- */
 const isSup = () => S.settings.role === 'supervisor';
-const SUP_BLOCKED = new Set(['pack-toggle', 'pack-open', 'note-edit', 'taxi-open', 'status', 'reason', 'remove', 'add-sub', 'flip-col', 'startcol', 'import-ok', 'make-pack', 'make-sup', 'drv-new', 'drv-edit', 'send-report']);
+const SUP_BLOCKED = new Set(['pack-toggle', 'pack-open', 'note-edit', 'taxi-open', 'status', 'reason', 'remove', 'add-sub', 'flip-col', 'startcol', 'import-ok', 'make-pack', 'make-sup', 'drv-new', 'drv-edit', 'send-report', 'ed-add', 'ed-del']);
 async function makeSupervisorPack(name) {
   if (!name) return toast('نام ناظر را بنویسید.', true);
   const id = 'sup-' + Math.random().toString(36).slice(2, 8);
@@ -1121,10 +1121,15 @@ async function unseal(box, k) { const pt = await crypto.subtle.decrypt({ name: '
 const isAdmin = () => !S.settings.lockedGroup && !isSup() && S.roster && S.roster.groups.length > 1;
 // replace roster + roster settings only; keep records, drivers, requests, lock and role. Removed people stay (archived) for history.
 async function applyRosterUpdate(next, settings) {
+  const lg = +S.settings.lockedGroup || 0;
+  let pend = [];
+  if (lg) { const ack = new Set(settings?.appliedEdits || []); pend = (S.settings.rosterEdits || []).filter(e => !ack.has(e.id)); }
   if (S.roster) for (const p of Object.values(S.roster.people)) if (!next.people[p.id]) next.people[p.id] = (p.manual || p.fromReport || p.archived) ? p : { ...p, archived: true };
+  for (const e of pend) applyIncomingEdit(next, e);
   await Store.setDoc('roster', 'main', next);
   S.roster = next;
   const keep = {};
+  if (lg) keep.rosterEdits = pend;
   if (settings?.template) { keep.template = settings.template; keep.tplV = settings.tplV; }
   if (settings?.startCol) keep.startCol = { ...(S.settings.startCol || {}), ...settings.startCol };
   await saveSettings(keep); recalc();
@@ -1166,7 +1171,7 @@ async function publishBundles() {
   S.pub = { status: 'running', at: Date.now(), msg: '' }; if (S.tab === 'data') render();
   try {
     const v = Date.now(); const files = [];
-    const settings = { template: S.settings.template, tplV: S.settings.tplV };
+    const settings = { template: S.settings.template, tplV: S.settings.tplV, appliedEdits: (S.settings.appliedEdits || []).slice(-400) };
     for (const [g, k] of Object.entries(S.settings.groupKeys || {})) {
       const gn = +g; if (!S.roster.groups.some(x => x.no === gn)) continue;
       files.push({ path: `g${gn}.json`, content: JSON.stringify({ v, ...(await seal({ kind: 'roster-update', group: gn, roster: rosterForGroup(gn), settings: { ...settings, startCol: { [gn]: S.settings.startCol?.[gn] || 1 } } }, k)) }) });
@@ -1210,7 +1215,7 @@ async function makeLeaderPack(g) {
   const t0 = todayJalali() || '';
   const keys = { ...(S.settings.groupKeys || {}) };
   if (!keys[g] && window.crypto?.subtle) { keys[g] = newKey(); await saveSettings({ groupKeys: keys }); }
-  const pack = { app: 'paiesh', kind: 'leader-pack', v: 1, group: g, key: keys[g] || null, rosterV: Date.now(), createdAt: Date.now(), roster: rosterForGroup(g), settings: { template: S.settings.template, tplV: S.settings.tplV, startCol: { [g]: S.settings.startCol?.[g] || 1 } } };
+  const pack = { app: 'paiesh', kind: 'leader-pack', v: 1, group: g, key: keys[g] || null, rosterV: Date.now(), createdAt: Date.now(), roster: rosterForGroup(g), settings: { template: S.settings.template, tplV: S.settings.tplV, appliedEdits: (S.settings.appliedEdits || []).slice(-400), startCol: { [g]: S.settings.startCol?.[g] || 1 } } };
   const name = `paiesh-leader-g${g}-${toLatin(t0).replace(/\//g, '-')}.txt`;
   const blob = new Blob([JSON.stringify(pack)], { type: 'text/plain' });
   let shared = false;
@@ -1245,8 +1250,9 @@ async function sendGroupReport() {
   }
   const requests = S.requests.filter(r => person(r.pid)?.group === g);
   requests.forEach(r => snap(r.pid));
-  if (!Object.keys(days).length && !requests.length) return toast(`هنوز برای ${GROUP_LABEL(g)} چیزی ثبت نشده است.`, true);
-  const payload = { app: 'paiesh', kind: 'group-report', v: 1, group: g, leader: groupOf(g)?.leader || '', sentAt: Date.now(), sentJalali: t0, days, people, requests };
+  const rosterEdits = (S.settings.rosterEdits || []).filter(e => +e.group === g);
+  if (!Object.keys(days).length && !requests.length && !rosterEdits.length) return toast(`هنوز برای ${GROUP_LABEL(g)} چیزی ثبت نشده است.`, true);
+  const payload = { app: 'paiesh', kind: 'group-report', v: 1, group: g, leader: groupOf(g)?.leader || '', sentAt: Date.now(), sentJalali: t0, days, people, requests, rosterEdits };
   const name = `paiesh-report-g${g}-${toLatin(t0).replace(/\//g, '-')}.txt`;
   const blob = new Blob([JSON.stringify(payload)], { type: 'text/plain' });
   let shared = false;
@@ -1294,14 +1300,25 @@ async function importReports(files) {
     if (i < 0) { reqs.push(r); reqChanged = true; st.reqN++; }
     else if ((r.updatedAt || 0) > (reqs[i].updatedAt || 0)) { reqs[i] = r; reqChanged = true; st.reqN++; }
   }
+  // people added / removed by the leaders in their own group
+  const appliedSet = new Set(S.settings.appliedEdits || []); let edN = 0, edBad = 0;
+  if (!S.settings.lockedGroup) for (const j of payloads) for (const e of j.rosterEdits || []) {
+    if (!e || !e.id || appliedSet.has(e.id) || +e.group !== +j.group) continue;
+    const res = applyIncomingEdit(S.roster, e);
+    appliedSet.add(e.id);
+    if (res.ok) { if (!res.same) { edN++; rosterChanged = true; } } else edBad++;
+  }
+  if (edN) { recalc(); schedulePublish(); }
+  st.edN = edN; st.edBad = edBad;
   try {
     for (const d of touched) await Store.setDoc('days', dayId(d), S.days[d]);
     if (rosterChanged) await Store.setDoc('roster', 'main', S.roster);
+    if (appliedSet.size !== (S.settings.appliedEdits || []).length) await saveSettings({ appliedEdits: [...appliedSet].slice(-400) });
     if (reqChanged) await saveRequests(reqs);
     if (payloads.length) await saveSettings({ inbox: (S.settings.inbox || []).concat(payloads.map(j => ({ group: +j.group, leader: j.leader || '', sentAt: j.sentAt, importedAt: Date.now(), n: Object.keys(j.days).length }))).slice(-300) });
   } catch (e) { toast('ذخیره‌ی گزارش‌ها کامل نشد: ' + (e.message || e.code || ''), true); }
   S.lastImport = st; S.exOpen = true;
-  toast(payloads.length ? `${fd(payloads.length)} گزارش وارد شد: ${fd(st.added)} روز جدید، ${fd(st.updated)} به‌روز.` : 'فایل معتبری پیدا نشد.', !payloads.length);
+  toast(payloads.length ? `${fd(payloads.length)} گزارش وارد شد: ${fd(st.added)} روز جدید، ${fd(st.updated)} به‌روز${st.edN ? '، ' + fd(st.edN) + ' تغییر در نفرات اعمال شد' : ''}${st.edBad ? '، ' + fd(st.edBad) + ' تغییر اعمال نشد' : ''}.` : 'فایل معتبری پیدا نشد.', !payloads.length);
   render();
 }
 
@@ -1337,7 +1354,7 @@ function viewData() {
   const locked = +S.settings.lockedGroup || 0;
   if (locked) {
     const lockCard = `<div class="card"><h2>نسخه‌ی سرگروه ${GROUP_LABEL(locked)}</h2><p class="small muted" style="margin:0">این گوشی فقط به نفرات و روزهای ${GROUP_LABEL(locked)} دسترسی دارد و گزارش همین گروه را برای ادمین می‌فرستد. اگر ادمین فایل سرگروه جدیدی فرستاد، از بخش پشتیبان پایین همین صفحه آن را انتخاب کنید.</p></div>`;
-    return header() + `<main class="wrap stack">${lockCard}${drivers}${backup}${verLine()}</main>`;
+    return header() + `<main class="wrap stack">${lockCard}${viewRosterEd()}${drivers}${backup}${verLine()}</main>`;
   }
   const packs = r && r.groups.length > 1 ? `<div class="card"><h2>فایل سرگروه‌ها</h2><p class="small muted" style="margin:0">برای هر سرگروه یک فایل بسازید و برایش بفرستید. در این فایل فقط نفرات و روزهای همان گروه هست؛ سرگروه آن را در وب‌اپ (بخش «انتخاب فایل پشتیبان یا فایل سرگروه») باز می‌کند و اپش روی گروه خودش قفل می‌شود.</p>
      <div class="row"><select id="pack-group" class="inp grow" style="width:auto">${r.groups.map(g => `<option value="${g.no}">${g.name}${g.leader ? ' · ' + esc(g.leader) : ''}</option>`).join('')}</select><button class="btn pri" data-act="make-pack">ساخت و ارسال فایل</button></div>
@@ -1354,7 +1371,7 @@ function viewData() {
   const supAdmin = r && r.groups.length > 1 ? `<div class="card"><h2>ناظر</h2><p class="small muted" style="margin:0">فایل ناظر را بسازید و برای او بفرستید؛ در وب‌اپ با «انتخاب فایل پشتیبان یا فایل سرگروه» باز می‌شود. ناظر گزارش‌ها را دریافت و جمع‌بندی می‌کند، ولی فایل سرگروه نمی‌سازد و نفرات را تغییر نمی‌دهد. برای قطع دسترسی، کد ناظر را به پشتیبان سامانه بدهید.</p>
      <div class="row"><input id="sup-name" class="inp grow" style="width:auto" placeholder="نام ناظر"><button class="btn pri" data-act="make-sup">ساخت و ارسال فایل ناظر</button></div>
      ${sups.length ? `<div class="tbl"><table class="num"><thead><tr><th>ناظر</th><th>کد</th><th>تاریخ ساخت</th></tr></thead><tbody>${sups.map(x => `<tr><td>${esc(x.name)}</td><td dir="ltr">${esc(x.id)}</td><td>${fd(fmtTime(x.created))}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>` : '';
-  return header() + `<main class="wrap stack">${mine}${sync}${info}${packs}${supAdmin}${drivers}${imp}${backup}${verLine()}</main>`;
+  return header() + `<main class="wrap stack">${mine}${sync}${viewRosterEd()}${info}${packs}${supAdmin}${drivers}${imp}${backup}${verLine()}</main>`;
 }
 
 /* what changes when a new file replaces the current roster */
@@ -1377,6 +1394,132 @@ function diffHtml(d) {
   return `<h3>تغییرات نسبت به فهرست فعلی</h3>${blk('جابه‌جا شده', d.moved, 'warn')}${blk('اضافه شده', d.added, 'ok')}${blk('حذف شده', d.removed, 'bad')}
     ${d.removed.length ? '<p class="small muted" style="margin:0">نفرات حذف‌شده در سوابق و جستجو با برچسب «خارج از فهرست فعلی» می‌مانند.</p>' : ''}
     ${d.kept.length ? `<p class="small muted" style="margin:0">روزهای ${esc(d.kept.map(fd).join('، '))} از قبل ثبت شده‌اند و با همان نفرات ثبت‌شده می‌مانند؛ بقیه‌ی روزهای آینده از فهرست جدید ساخته می‌شوند.</p>` : ''}`;
+}
+
+/* ---------- add / remove people in a group (the leader for their own group, the admin for any) ---------- */
+function recomputeQuota(R) {
+  const quotaBy = {}, quota = {};
+  for (const grp of R.groups) for (const col of [1, 2]) {
+    const c = {};
+    for (const r of grp.rows) { const reg = r['r' + col] ?? R.people[r['c' + col]]?.region; if (reg != null) c[reg] = (c[reg] || 0) + 1; }
+    quotaBy[grp.no + ':' + col] = c;
+    for (const [reg, n] of Object.entries(c)) quota[reg] = Math.max(quota[reg] || 0, n);
+  }
+  R.quota = quota; R.quotaBy = quotaBy;
+}
+// a person is put in the first vacant slot of that column and region; if there is none, the column gets one more slot
+function planAdd(R, e) {
+  const grp = R.groups.find(x => x.no === +e.group);
+  if (!grp) return { ok: false, msg: 'گروه پیدا نشد.' };
+  const col = +e.col, region = numOr(e.region), name = fa(e.name), ph = normPhone(e.phone);
+  if (![1, 2].includes(col)) return { ok: false, msg: 'ستون را انتخاب کنید.' };
+  if (region == null) return { ok: false, msg: 'منطقه‌ی پایش را انتخاب کنید.' };
+  if (!name) return { ok: false, msg: 'نام را وارد کنید.' };
+  if (!ph.ok) return { ok: false, msg: 'شماره باید ۱۱ رقم و با ۰۹ شروع شود.' };
+  let id = ph.phone;
+  const ex = R.people[id];
+  if (ex && !ex.archived) {
+    if (ex.group === grp.no && ex.col === col) return { ok: false, msg: `${ex.name} همین حالا در ${COL_LABEL(col)} این گروه است.` };
+    id = id + '@' + grp.no + '.' + col; while (R.people[id] && !R.people[id].archived) id += '+';
+  }
+  R.people[id] = { id, name, phone: ph.phone, phoneOk: true, home: numOr(e.home), gas: numOr(e.gas), region, group: grp.no, col };
+  let row = grp.rows.find(r => !r['c' + col] && r['r' + col] === region) || grp.rows.find(r => !r['c' + col] && r['r' + col] == null);
+  if (!row) { row = { c1: null, c2: null, r1: null, r2: null }; grp.rows.push(row); }
+  row['c' + col] = id; row['r' + col] = region;
+  recomputeQuota(R);
+  return { ok: true, pid: id };
+}
+// the slot stays as a vacancy of that region (the daily need does not change); the person stays in the records as "outside the roster"
+function planRemove(R, pid) {
+  const p = R.people[pid];
+  if (!p) return { ok: false, msg: 'این نفر پیدا نشد.' };
+  for (const grp of R.groups) for (const r of grp.rows) for (const c of [1, 2]) if (r['c' + c] === pid) { r['c' + c] = null; if (r['r' + c] == null) r['r' + c] = p.region; }
+  p.archived = true; p.removedAt = Date.now();
+  recomputeQuota(R);
+  return { ok: true };
+}
+// an edit coming from a leader's report, or one a leader still has pending after a roster update; safe to run twice
+function applyIncomingEdit(R, e) {
+  if (e.op === 'add') {
+    const ph = normPhone(e.phone).phone;
+    if (Object.values(R.people).some(p => !p.archived && p.phone === ph && p.group === +e.group && p.col === +e.col)) return { ok: true, same: true };
+    return planAdd(R, e);
+  }
+  if (e.op === 'remove') {
+    let p = R.people[e.pid];
+    if (!p || p.archived || p.group !== +e.group) p = Object.values(R.people).find(x => !x.archived && x.group === +e.group && x.col === +e.col && x.phone === e.phone);
+    if (!p) return { ok: true, same: true };
+    return planRemove(R, p.id);
+  }
+  return { ok: false, msg: 'نوع تغییر نامعتبر است.' };
+}
+const newEditId = () => 'ed' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+async function doRosterEdit(edit) {
+  const locked = +S.settings.lockedGroup || 0;
+  if (locked && locked !== +edit.group) return toast('این گوشی فقط برای گروه خودش مجاز است.', true), false;
+  if (isSup()) return toast('نسخه‌ی ناظر فقط مشاهده می‌کند.', true), false;
+  const res = edit.op === 'add' ? planAdd(S.roster, edit) : planRemove(S.roster, edit.pid);
+  if (!res.ok) return toast(res.msg, true), false;
+  try { await Store.setDoc('roster', 'main', S.roster); }
+  catch (err) { toast('ذخیره نشد: ' + (err.message || err.code || ''), true); return false; }
+  if (locked) await saveSettings({ rosterEdits: (S.settings.rosterEdits || []).concat({ ...edit, pid: res.pid || edit.pid, at: Date.now() }) });
+  else schedulePublish();
+  recalc(); render();
+  toast(edit.op === 'add' ? `${fa(edit.name)} اضافه شد.` : 'نفر از فهرست گروه حذف شد.');
+  return true;
+}
+function openPersonAdd(g, col, reg) {
+  const grp = groupOf(g); if (!grp) return;
+  const scrim = document.createElement('div'); scrim.className = 'scrim';
+  const regs = c => { const q = quotaFor(g, c); return Object.keys(q).length ? regionList(q) : regionList(); };
+  const vacant = (c, r) => grp.rows.some(x => !x['c' + c] && x['r' + c] === r);
+  scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="افزودن نفر"><header><h2 class="grow">افزودن نفر به ${esc(grp.name)}</h2><button class="iconbtn" data-close aria-label="بستن">✕</button></header>
+    <div class="body"><label class="f">نام و نام خانوادگی<input id="pa-name" class="inp"></label>
+    <label class="f">شماره تماس<input id="pa-phone" class="inp" inputmode="tel" dir="ltr" placeholder="09…"></label>
+    <div class="row"><label class="f grow">ستون<select id="pa-col" class="inp"><option value="1" ${col !== 2 ? 'selected' : ''}>ستون اول</option><option value="2" ${col === 2 ? 'selected' : ''}>ستون دوم</option></select></label>
+    <label class="f grow">منطقه‌ی پایش<select id="pa-reg" class="inp"></select></label></div>
+    <div class="row"><label class="f grow">محل سکونت (منطقه‌ی شهرداری)<input id="pa-home" class="inp" inputmode="numeric"></label><label class="f grow">منطقه‌ی گاز محل سکونت<input id="pa-gas" class="inp" inputmode="numeric"></label></div>
+    <p id="pa-note" class="small muted" style="margin:0"></p>
+    <button class="btn pri" id="pa-save">افزودن</button></div></div>`;
+  document.body.appendChild(scrim);
+  const fill = () => {
+    const c = +$('#pa-col', scrim).value, cur = numOr($('#pa-reg', scrim).value);
+    const list = regs(c); const pick = list.includes(cur) ? cur : (list.includes(reg) ? reg : (list.find(r => vacant(c, r)) ?? list[0]));
+    $('#pa-reg', scrim).innerHTML = list.map(r => `<option value="${r}" ${r === pick ? 'selected' : ''}>منطقه ${fd(r)}${vacant(c, r) ? ' (جای خالی)' : ''}</option>`).join('');
+    note();
+  };
+  const note = () => {
+    const c = +$('#pa-col', scrim).value, r = numOr($('#pa-reg', scrim).value);
+    $('#pa-note', scrim).textContent = vacant(c, r) ? 'این نفر جای خالی همین منطقه را پر می‌کند.' : 'این منطقه در این ستون جای خالی ندارد؛ با افزودن، نیاز روزانه‌ی همین ستون یک نفر بیشتر می‌شود. اگر می‌خواهید کسی را جایگزین کنید، اول او را حذف کنید.';
+  };
+  fill();
+  scrim.addEventListener('change', e => { if (e.target.id === 'pa-col') fill(); if (e.target.id === 'pa-reg') note(); });
+  scrim.addEventListener('click', async e => {
+    if (e.target === scrim || e.target.closest('[data-close]')) return scrim.remove();
+    if (e.target.id !== 'pa-save') return;
+    const edit = { id: newEditId(), op: 'add', group: g, col: +$('#pa-col', scrim).value, region: numOr($('#pa-reg', scrim).value), name: $('#pa-name', scrim).value, phone: $('#pa-phone', scrim).value, home: $('#pa-home', scrim).value, gas: $('#pa-gas', scrim).value };
+    if (await doRosterEdit(edit)) scrim.remove();
+  });
+}
+function viewRosterEd() {
+  const r = S.roster; if (!r || isSup()) return '';
+  const locked = +S.settings.lockedGroup || 0;
+  const g = locked || +S.edGroup || r.groups[0]?.no;
+  const grp = r.groups.find(x => x.no === g); if (!grp) return '';
+  const pend = locked ? (S.settings.rosterEdits || []).length : 0;
+  const colHtml = c => {
+    const slots = grp.rows.map(row => ({ pid: row['c' + c], reg: row['r' + c] ?? r.people[row['c' + c]]?.region })).filter(x => x.pid || x.reg != null).sort((a, b) => (a.reg ?? 99) - (b.reg ?? 99));
+    return `<h3>${COL_LABEL(c)}</h3>` + (slots.map(x => {
+      const p = x.pid && r.people[x.pid];
+      return p ? `<div class="pick"><div class="grow"><b>${esc(p.name)}</b> <span class="small muted num">${fd(p.phone)}</span><div class="pinfo">پایش منطقه ${fd(x.reg ?? '-')}${p.home != null ? ' · سکونت منطقه ' + fd(p.home) : ''}</div></div><button class="btn ghost danger" data-act="ed-del" data-pid="${esc(p.id)}">حذف</button></div>`
+        : `<div class="pick"><span class="grow small">جای خالی · منطقه ${fd(x.reg)}</span><button class="btn" data-act="ed-add" data-g="${g}" data-c="${c}" data-reg="${x.reg}">+ افزودن</button></div>`;
+    }).join('') || '<p class="small muted" style="margin:0">نفری ثبت نشده.</p>');
+  };
+  const sel = locked ? '' : `<select id="ed-group" class="inp" style="width:auto">${r.groups.map(x => `<option value="${x.no}" ${x.no === g ? 'selected' : ''}>${x.name}</option>`).join('')}</select>`;
+  return `<div class="card"><div class="row"><h2 class="grow">نفرات ${esc(grp.name)}</h2>${sel}<button class="btn pri" data-act="ed-add" data-g="${g}" data-c="0">+ افزودن نفر</button></div>
+    <p class="small muted" style="margin:0">حذف یا افزودن نفر همین‌جا انجام می‌شود. جای نفر حذف‌شده «جای خالی» می‌ماند تا نفر جدید جایش بیاید؛ سوابق او حفظ می‌شود.${locked ? ' تغییرها با «ارسال گزارش» برای ادمین می‌رود.' : ''}</p>
+    ${pend ? `<div><span class="pill warn">${fd(pend)} تغییر هنوز برای ادمین نرفته؛ «ارسال گزارش» را بزنید.</span></div>` : ''}
+    ${colHtml(1)}${colHtml(2)}</div>`;
 }
 
 /* fix a person's name or phone (admin). The internal id stays, so past records keep pointing at the same person. */
@@ -1772,6 +1915,12 @@ document.addEventListener('click', async e => {
     case 'taxi-open': return openTaxi();
     case 'rep-notes': S.rep.onlyNotes = !S.rep.onlyNotes; return render();
     case 'person-edit': return openPersonEdit(d.pid);
+    case 'ed-add': return openPersonAdd(+d.g, +d.c || 0, d.reg !== undefined ? +d.reg : null);
+    case 'ed-del': {
+      if (t.dataset.sure !== '1') { t.dataset.sure = '1'; t.textContent = 'برای حذف دوباره بزنید'; return; }
+      const p = person(d.pid); if (!p) return;
+      return void await doRosterEdit({ id: newEditId(), op: 'remove', group: p.group, col: p.col, pid: p.id, name: p.name, phone: p.phone });
+    }
     case 'req-new': return openRequest(null, d.pid);
     case 'req-edit': return openRequest(S.requests.find(x => x.id === d.id));
     case 'req-filter': S.reqFilter = d.v; return render();
@@ -1816,6 +1965,7 @@ document.addEventListener('click', async e => {
 document.addEventListener('change', async e => {
   const t = e.target;
   if (isSup() && (t.classList.contains('drv-sel') || t.classList.contains('reason-inp') || t.id === 'day-note')) { toast('نسخه‌ی ناظر فقط مشاهده می‌کند.', true); return render(); }
+  if (t.id === 'ed-group') { S.edGroup = +t.value; return render(); }
   if (t.id === 'date-sel') { S.date = t.value; return render(); }
   if (t.id === 'msg-sel') { S.msgDate = t.value; return render(); }
   if (t.id === 'rep-from') { S.rep.from = t.value; S.rep.period = ''; return render(); }
