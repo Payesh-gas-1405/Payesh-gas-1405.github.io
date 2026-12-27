@@ -205,7 +205,7 @@ td.st-absent{color:var(--bad);font-weight:700}
 <script>
 /* ---------- roster preload (stays null in the published page; the roster lives in the store) ---------- */
 const PRELOAD = null;
-const APP_VERSION = '25';
+const APP_VERSION = '26';
 
 /* ---------- small helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -612,7 +612,7 @@ function personRow(a, i) {
         ${a.sub ? `<button data-act="remove" data-i="${i}" aria-label="حذف جایگزین">✕</button>` : ''}
       </div></div>
       ${a.note ? `<div class="small" style="color:var(--warn)">یادداشت: ${esc(a.note)}</div>` : ''}
-      <div class="row small">${p.phone ? `<button class="chip" data-act="copy-phone" data-p="${p.phone}">کپی شماره</button>` : ''}<button class="chip" data-act="show-turns" data-pid="${esc(a.pid)}">نوبت‌ها</button>${!isSup() && p.group && !p.archived && p.group === dayView(S.date)?.sc.group ? `<button class="chip" data-act="ed-place" data-pid="${esc(a.pid)}">تغییر ستون / حذف</button>` : ''}<button class="chip" data-act="note-edit" data-pid="${esc(a.pid)}">${a.note ? 'ویرایش یادداشت' : 'یادداشت'}</button>${packOn() && a.status !== 'absent' ? (packSet(S.date).has(a.pid) ? `<button class="chip ok" data-act="pack-toggle" data-pid="${esc(a.pid)}">پک: تحویل شد</button>` : `<button class="chip" data-act="pack-toggle" data-pid="${esc(a.pid)}">پک: نگرفته</button>`) : ''}
+      <div class="row small">${p.phone ? `<button class="chip" data-act="copy-phone" data-p="${p.phone}">کپی شماره</button>` : ''}<button class="chip" data-act="show-turns" data-pid="${esc(a.pid)}">نوبت‌ها</button>${!isSup() && p.group && !p.archived && p.group === dayView(S.date)?.sc.group ? `<button class="chip" data-act="ed-place" data-pid="${esc(a.pid)}">تغییر گروه / ستون / حذف</button>` : ''}<button class="chip" data-act="note-edit" data-pid="${esc(a.pid)}">${a.note ? 'ویرایش یادداشت' : 'یادداشت'}</button>${packOn() && a.status !== 'absent' ? (packSet(S.date).has(a.pid) ? `<button class="chip ok" data-act="pack-toggle" data-pid="${esc(a.pid)}">پک: تحویل شد</button>` : `<button class="chip" data-act="pack-toggle" data-pid="${esc(a.pid)}">پک: نگرفته</button>`) : ''}
         <label class="row grow" style="gap:4px;min-width:160px">راننده:<select class="inp drv-sel grow" data-i="${i}" style="padding:3px 6px">${driverOptions(a.driver)}</select></label></div>${driverMsgRow(a, p, dayView(S.date), true)}${reasons}</div>`;
 }
 
@@ -655,7 +655,7 @@ function turnsOf(pid) {
     const live = rec && rec.col === S.colMap[sc.date] && rec.group === sc.group && rec.assigns?.length;
     const a = live ? rec.assigns.find(x => x.pid === pid) : null;
     const cov = a ? coverMap(rec.assigns) : null;
-    const rostered = sc.group === p.group && S.colMap[sc.date] === p.col;
+    const rostered = !p.archived && sc.group === p.group && S.colMap[sc.date] === p.col && (!p.since || sc.date >= p.since);
     if (a) out.push({ sc, status: effStatus(a, cov), coveredBy: cov.get(a.pid), note: a.note || '', reason: a.reason, region: a.region, sub: a.sub, driver: a.driver, drvObj: drvOf(a) });
     else if (rostered && !live) out.push({ sc, status: 'due', region: p.region });
     // a recorded day keeps its own list of people: someone who joined the column later had no turn on it
@@ -1326,7 +1326,7 @@ async function importReports(files) {
     if (reqChanged) await saveRequests(reqs);
     if (payloads.length) await saveSettings({ inbox: (S.settings.inbox || []).concat(payloads.map(j => ({ group: +j.group, leader: j.leader || '', sentAt: j.sentAt, importedAt: Date.now(), n: Object.keys(j.days).length }))).slice(-300) });
   } catch (e) { toast('ذخیره‌ی گزارش‌ها کامل نشد: ' + (e.message || e.code || ''), true); }
-  if (edN) try { for (const g of new Set(payloads.map(j => +j.group))) await syncDays(g); } catch (e) { toast('روزهای ثبت‌شده به‌روز نشد: ' + (e.message || e.code || ''), true); }
+  if (edN) try { for (const g of new Set(payloads.flatMap(j => [+j.group, ...(j.rosterEdits || []).map(e => +e.toGroup)]).filter(Boolean))) await syncDays(g); } catch (e) { toast('روزهای ثبت‌شده به‌روز نشد: ' + (e.message || e.code || ''), true); }
   S.lastImport = st; S.exOpen = true;
   toast(payloads.length ? `${fd(payloads.length)} گزارش وارد شد: ${fd(st.added)} روز جدید، ${fd(st.updated)} به‌روز${st.edN ? '، ' + fd(st.edN) + ' تغییر در نفرات اعمال شد' : ''}${st.edBad ? '، ' + fd(st.edBad) + ' تغییر اعمال نشد' : ''}.` : 'فایل معتبری پیدا نشد.', !payloads.length);
   render();
@@ -1476,6 +1476,25 @@ function planMove(R, e) {
   recomputeQuota(R);
   return { ok: true, pid: p.id };
 }
+// move someone to another group. The old record is archived (its past days stay with the old group) and a new record starts in the new group.
+// A leader's phone holds only its own group: there the person just leaves, and the admin's phone completes the move.
+function planTransfer(R, e) {
+  const p = R.people[e.pid], A = slotOf(R, e.pid), col = +e.toCol, region = numOr(e.region), tg = +e.toGroup;
+  if (!p || p.archived || !A || A.grp.no !== +e.group) return { ok: false, msg: 'این نفر در فهرست گروه پیدا نشد.' };
+  if (!tg || tg === A.grp.no || ![1, 2].includes(col) || region == null) return { ok: false, msg: 'گروه، ستون و منطقه‌ی مقصد را انتخاب کنید.' };
+  const to = R.groups.find(x => x.no === tg);
+  if (!to) return R.groups.length === 1 ? planRemove(R, p.id) : { ok: false, msg: 'گروه مقصد پیدا نشد.' };
+  if (Object.values(R.people).some(x => x !== p && !x.archived && x.group === tg && x.col === col && (p.phoneOk ? x.phone === p.phone : x.name === p.name))) return { ok: false, msg: `${p.name} همین حالا در ${COL_LABEL(col)} ${GROUP_LABEL(tg)} هست.` };
+  let id = p.id.split('@')[0] + '@' + tg + '.' + col; while (R.people[id]) id += '+';
+  const { archived, removedAt, ...keep } = p;
+  planRemove(R, p.id);
+  R.people[id] = { ...keep, id, group: tg, col, region, since: e.since || todayJalali() || undefined };
+  let row = to.rows.find(x => !x['c' + col] && x['r' + col] === region) || to.rows.find(x => !x['c' + col] && x['r' + col] == null);
+  if (!row) { row = { c1: null, c2: null, r1: null, r2: null }; to.rows.push(row); }
+  row['c' + col] = id; row['r' + col] = region;
+  recomputeQuota(R);
+  return { ok: true, pid: id };
+}
 // a day that is already stored keeps its own list; bring today's and later stored days in line with the edited roster.
 // Only people without a status are touched: went / absent and substitutes stay as recorded.
 async function syncDays(g) {
@@ -1506,6 +1525,11 @@ function applyIncomingEdit(R, e) {
     if (!p) return { ok: true, same: true };
     return planRemove(R, p.id);
   }
+  if (e.op === 'transfer') {
+    let p = R.people[e.pid];
+    if (!p || p.archived || p.group !== +e.group) { const c = Object.values(R.people).filter(x => !x.archived && x.group === +e.group && (e.phone ? x.phone === e.phone : x.name === e.name)); p = c.find(x => x.col === +e.col) || c[0]; }
+    return p ? planTransfer(R, { ...e, pid: p.id }) : { ok: true, same: true };
+  }
   if (e.op === 'move') {
     const find = (pid, phone, name, col) => { const p = R.people[pid]; if (p && !p.archived && p.group === +e.group) return p;
       const c = Object.values(R.people).filter(x => !x.archived && x.group === +e.group && (phone ? x.phone === phone : x.name === name)); return c.find(x => x.col === col) || c[0]; };
@@ -1522,16 +1546,16 @@ async function doRosterEdit(edit) {
   const locked = +S.settings.lockedGroup || 0;
   if (locked && locked !== +edit.group) return toast('این گوشی فقط برای گروه خودش مجاز است.', true), false;
   if (isSup()) return toast('نسخه‌ی ناظر فقط مشاهده می‌کند.', true), false;
-  const res = edit.op === 'add' ? planAdd(S.roster, edit) : edit.op === 'move' ? planMove(S.roster, edit) : planRemove(S.roster, edit.pid);
+  const res = edit.op === 'add' ? planAdd(S.roster, edit) : edit.op === 'move' ? planMove(S.roster, edit) : edit.op === 'transfer' ? planTransfer(S.roster, edit) : planRemove(S.roster, edit.pid);
   if (!res.ok) return toast(res.msg, true), false;
   try { await Store.setDoc('roster', 'main', S.roster); }
   catch (err) { toast('ذخیره نشد: ' + (err.message || err.code || ''), true); return false; }
-  if (locked) await saveSettings({ rosterEdits: (S.settings.rosterEdits || []).concat({ ...edit, pid: res.pid || edit.pid, at: Date.now() }) });
+  if (locked) await saveSettings({ rosterEdits: (S.settings.rosterEdits || []).concat({ ...edit, pid: edit.op === 'transfer' ? edit.pid : res.pid || edit.pid, at: Date.now() }) });
   else schedulePublish();
   recalc();
-  try { await syncDays(+edit.group); } catch (err) { toast('روزهای ثبت‌شده به‌روز نشد: ' + (err.message || err.code || ''), true); }
+  try { await syncDays(+edit.group); if (edit.toGroup) await syncDays(+edit.toGroup); } catch (err) { toast('روزهای ثبت‌شده به‌روز نشد: ' + (err.message || err.code || ''), true); }
   render();
-  toast(edit.op === 'move' ? (edit.pid2 ? `${edit.name} و ${edit.name2} جابه‌جا شدند.` : `${edit.name} به ${COL_LABEL(+edit.toCol)}، منطقه ${fd(edit.region)} رفت.`) : edit.op === 'add' ? `${fa(edit.name)} اضافه شد.` : 'نفر از فهرست گروه حذف شد.');
+  toast(edit.op === 'transfer' ? `${edit.name} به ${GROUP_LABEL(+edit.toGroup)}، ${COL_LABEL(+edit.toCol)} رفت.${locked ? ' با «ارسال گزارش» برای ادمین نهایی می‌شود.' : ''}` : edit.op === 'move' ? (edit.pid2 ? `${edit.name} و ${edit.name2} جابه‌جا شدند.` : `${edit.name} به ${COL_LABEL(+edit.toCol)}، منطقه ${fd(edit.region)} رفت.`) : edit.op === 'add' ? `${fa(edit.name)} اضافه شد.` : 'نفر از فهرست گروه حذف شد.');
   return true;
 }
 function openPersonAdd(g, col, reg) {
@@ -1573,38 +1597,42 @@ function openPlace(pid) {
   if (!at) return toast('این نفر جزو فهرست ثابت گروه نیست.', true);
   const cur = { col: at.c, reg: at.row['r' + at.c] ?? p.region };
   const scrim = document.createElement('div'); scrim.className = 'scrim';
-  const vacant = (c, r) => at.grp.rows.some(x => !x['c' + c] && x['r' + c] === r);
+  const gnos = S.roster.groupNos || S.roster.groups.map(x => x.no);
+  const vacant = (c, r) => !!groupOf(val().g)?.rows.some(x => !x['c' + c] && x['r' + c] === r);
   scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="ویرایش جایگاه"><header><h2 class="grow">${esc(p.name)}</h2><button class="iconbtn" data-close aria-label="بستن">✕</button></header>
     <div class="body"><p class="small muted" style="margin:0">الان: ${GROUP_LABEL(g)} · ${COL_LABEL(cur.col)} · منطقه ${fd(cur.reg ?? '-')}</p>
+    <label class="f">گروه<select id="pl-grp" class="inp">${gnos.map(n => `<option value="${n}" ${n === g ? 'selected' : ''}>${GROUP_LABEL(n)}${n === g ? ' (همین گروه)' : ''}</option>`).join('')}</select></label>
     <div class="row"><label class="f grow">ستون<select id="pl-col" class="inp"><option value="1">ستون اول</option><option value="2">ستون دوم</option></select></label>
     <label class="f grow">منطقه‌ی پایش<select id="pl-reg" class="inp"></select></label></div>
-    <label class="f">جابه‌جا شود با<select id="pl-with" class="inp"></select></label>
+    <label class="f" id="pl-with-box">جابه‌جا شود با<select id="pl-with" class="inp"></select></label>
     <p id="pl-note" class="small muted" style="margin:0"></p>
     <button class="btn pri" id="pl-save">ذخیره‌ی تغییر</button>
     ${+S.settings.lockedGroup ? '' : '<button class="btn" id="pl-info">ویرایش نام و شماره</button>'}
     <button class="btn ghost danger" id="pl-del">حذف از گروه</button></div></div>`;
   document.body.appendChild(scrim);
-  const val = () => ({ c: +$('#pl-col', scrim).value, r: numOr($('#pl-reg', scrim).value), w: $('#pl-with', scrim).value });
+  const val = () => ({ g: +$('#pl-grp', scrim).value, c: +$('#pl-col', scrim).value, r: numOr($('#pl-reg', scrim).value), w: $('#pl-with', scrim).value });
   const fill = first => {
     const c = first ? cur.col : val().c, r0 = first ? cur.reg : val().r;
     if (first) $('#pl-col', scrim).value = c;
-    const regs = [...new Set([...regionList(quotaFor(g, c)), cur.reg])].filter(x => x != null).sort((a, b) => a - b);
+    const regs = [...new Set([...regionList(quotaFor(val().g, c)), cur.reg])].filter(x => x != null).sort((a, b) => a - b);
     $('#pl-reg', scrim).innerHTML = regs.map(x => `<option value="${x}" ${x === r0 ? 'selected' : ''}>منطقه ${fd(x)}${vacant(c, x) ? ' (جای خالی)' : ''}</option>`).join('');
     withList();
   };
   const withList = () => {
-    const { c, r } = val();
-    const ppl = at.grp.rows.filter(x => x['c' + c] && x['c' + c] !== pid && (x['r' + c] ?? person(x['c' + c])?.region) === r).map(x => person(x['c' + c]));
+    const { g: tg, c, r } = val();
+    $('#pl-with-box', scrim).hidden = tg !== g;
+    const ppl = tg !== g ? [] : at.grp.rows.filter(x => x['c' + c] && x['c' + c] !== pid && (x['r' + c] ?? person(x['c' + c])?.region) === r).map(x => person(x['c' + c]));
     $('#pl-with', scrim).innerHTML = '<option value="">هیچ‌کس، فقط همین نفر</option>' + ppl.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('');
     note();
   };
   const note = () => {
-    const { c, r, w } = val();
-    $('#pl-note', scrim).textContent = c === cur.col && r === cur.reg ? 'ستون یا منطقه را عوض کنید.' : w ? `${person(w).name} به ${COL_LABEL(cur.col)}، منطقه ${fd(cur.reg)} می‌رود.`
+    const { g: tg, c, r, w } = val();
+    if (tg !== g) { $('#pl-note', scrim).textContent = `از ${GROUP_LABEL(g)} به ${GROUP_LABEL(tg)} می‌رود. جای فعلی خالی می‌ماند و سوابق قبلی در گروه فعلی حفظ می‌شود. ${!groupOf(tg) ? 'با «ارسال گزارش» برای ادمین نهایی می‌شود.' : vacant(c, r) ? 'جای خالی همین منطقه پر می‌شود.' : 'در مقصد جای خالی نیست؛ نیاز روزانه‌ی آن ستون یک نفر بیشتر می‌شود.'}`; return; }
+    $('#pl-note', scrim).textContent = c === cur.col && r === cur.reg ? 'گروه، ستون یا منطقه را عوض کنید.' : w ? `${person(w).name} به ${COL_LABEL(cur.col)}، منطقه ${fd(cur.reg)} می‌رود.`
       : `جای فعلی خالی می‌ماند. ${vacant(c, r) ? 'جای خالی همین منطقه پر می‌شود.' : 'در مقصد جای خالی نیست؛ نیاز روزانه‌ی آن ستون یک نفر بیشتر می‌شود.'}`;
   };
   fill(true);
-  scrim.addEventListener('change', e => { if (e.target.id === 'pl-col') fill(); if (e.target.id === 'pl-reg') withList(); if (e.target.id === 'pl-with') note(); });
+  scrim.addEventListener('change', e => { if (e.target.id === 'pl-col' || e.target.id === 'pl-grp') fill(); if (e.target.id === 'pl-reg') withList(); if (e.target.id === 'pl-with') note(); });
   scrim.addEventListener('click', async e => {
     if (e.target === scrim || e.target.closest('[data-close]')) return scrim.remove();
     if (e.target.id === 'pl-info') { scrim.remove(); return openPersonEdit(pid); }
@@ -1614,8 +1642,9 @@ function openPlace(pid) {
       if (await doRosterEdit({ ...base, op: 'remove' })) scrim.remove();
     }
     if (e.target.id === 'pl-save') {
-      const { c, r, w } = val(); const q = w && person(w);
-      if (c === cur.col && r === cur.reg) return toast('ستون یا منطقه را عوض کنید.', true);
+      const { g: tg, c, r, w } = val(); const q = w && person(w);
+      if (tg !== g) { if (await doRosterEdit({ ...base, op: 'transfer', toGroup: tg, toCol: c, region: r, since: todayJalali() || undefined })) scrim.remove(); return; }
+      if (c === cur.col && r === cur.reg) return toast('گروه، ستون یا منطقه را عوض کنید.', true);
       if (await doRosterEdit({ ...base, op: 'move', toCol: c, region: r, ...(q ? { pid2: q.id, name2: q.name, phone2: q.phone } : {}) })) scrim.remove();
     }
   });
@@ -1636,7 +1665,7 @@ function viewRosterEd() {
   };
   const sel = locked ? '' : `<select id="ed-group" class="inp" style="width:auto">${r.groups.map(x => `<option value="${x.no}" ${x.no === g ? 'selected' : ''}>${x.name}</option>`).join('')}</select>`;
   return `<div class="card" id="roster-ed"><div class="row"><h2 class="grow">نفرات ${esc(grp.name)}</h2>${sel}<button class="btn pri" data-act="ed-add" data-g="${g}" data-c="0">+ افزودن نفر</button></div>
-    <p class="small muted" style="margin:0">حذف، افزودن و تغییر ستون یا منطقه همین‌جا انجام می‌شود. جای نفر حذف‌شده «جای خالی» می‌ماند تا نفر جدید جایش بیاید؛ سوابق او حفظ می‌شود.${locked ? ' تغییرها با «ارسال گزارش» برای ادمین می‌رود.' : ''}</p>
+    <p class="small muted" style="margin:0">حذف، افزودن و تغییر گروه، ستون یا منطقه همین‌جا انجام می‌شود. جای نفر حذف‌شده «جای خالی» می‌ماند تا نفر جدید جایش بیاید؛ سوابق او حفظ می‌شود.${locked ? ' تغییرها با «ارسال گزارش» برای ادمین می‌رود.' : ''}</p>
     ${pend ? `<div><span class="pill warn">${fd(pend)} تغییر هنوز برای ادمین نرفته؛ «ارسال گزارش» را بزنید.</span></div>` : ''}
     ${colHtml(1)}${colHtml(2)}</div>`;
 }
