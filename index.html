@@ -205,7 +205,7 @@ td.st-absent{color:var(--bad);font-weight:700}
 <script>
 /* ---------- roster preload (stays null in the published page; the roster lives in the store) ---------- */
 const PRELOAD = null;
-const APP_VERSION = '26';
+const APP_VERSION = '27';
 
 /* ---------- small helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
@@ -1284,8 +1284,8 @@ async function importReports(files) {
   // an id this phone does not know may be the same person under another slot id: match name (and phone) inside the reporting group
   const localId = (j, pid) => {
     const q = j.people?.[pid];
-    if (!pid || person(pid) || !q) return pid;
-    const c = Object.values(S.roster.people).filter(p => !p.archived && p.group === +j.group && (p.phone === q.phone || p.name === q.name));
+    if (!pid || !q || (person(pid) && person(pid).group === +j.group)) return pid;
+    const c = Object.values(S.roster.people).filter(p => !p.archived && p.group === +j.group && (p.phone === q.phone || (p.name === q.name && !(p.phoneOk && q.phoneOk))) && (q.group == null || q.group === +j.group));
     return (c.find(p => p.col === q.col) || c[0])?.id || pid;
   };
   const ensurePerson = (j, pid) => { if (!person(pid) && j.people?.[pid]) { S.roster.people[pid] = { ...j.people[pid], archived: true, fromReport: true }; rosterChanged = true; } };
@@ -1313,6 +1313,7 @@ async function importReports(files) {
   const appliedSet = new Set(S.settings.appliedEdits || []); let edN = 0, edBad = 0;
   if (!S.settings.lockedGroup) for (const j of payloads) for (const e of j.rosterEdits || []) {
     if (!e || !e.id || appliedSet.has(e.id) || +e.group !== +j.group) continue;
+    if ((e.at || 0) && e.at < (S.settings.listAt?.[+e.group] || 0)) { appliedSet.add(e.id); continue; }   // older than the group's latest list
     const res = applyIncomingEdit(S.roster, e);
     appliedSet.add(e.id);
     if (res.ok) { if (!res.same) { edN++; rosterChanged = true; } } else edBad++;
@@ -1354,7 +1355,7 @@ function viewData() {
      ${ds.length ? ds.map(d => `<div class="pick"><div class="grow"><b>${esc(d.name)}</b> <span class="small muted num">${fd(d.phone)}</span><div class="pinfo">${esc([d.car, d.plate ? 'پلاک ' + d.plate : '', d.note].filter(Boolean).join(' · ') || '—')}</div></div>${d.phone ? `<a class="btn" href="tel:${esc(d.phone)}">تماس</a>` : ''}<button class="btn" data-act="drv-edit" data-id="${esc(d.id)}">ویرایش</button></div>`).join('') : '<p class="small muted" style="margin:0">هنوز راننده‌ای ثبت نشده. از این‌جا یا از فهرست «راننده» کنار هر نفر در روز پایش اضافه کنید.</p>'}</div>` : '';
   const backup = !r ? `<div class="card"><h2>بازگردانی از پشتیبان</h2><p class="small muted" style="margin:0">فایل پشتیبانی که از نسخه‌ی دیگر اپ (مثلاً لینک Claude) گرفته‌اید را انتخاب کنید؛ فهرست، سوابق، رانندگان و درخواست‌ها برمی‌گردند.</p>
      <label class="btn pri" style="align-self:flex-start">انتخاب فایل پشتیبان یا فایل سرگروه<input type="file" id="backup-file" hidden></label></div>` : `<div class="card"><h2>پشتیبان</h2><p class="small muted" style="margin:0">یک فایل کامل از فهرست، سوابق، رانندگان و تنظیمات. برای انتقال به گوشی دیگر یا نگهداری. ${S.settings.lastBackup ? 'آخرین پشتیبان: ' + fd(new Intl.DateTimeFormat('fa-IR', { dateStyle: 'medium' }).format(S.settings.lastBackup)) : 'هنوز پشتیبانی گرفته نشده.'}</p>
-     <div class="row"><button class="btn" data-act="backup">دریافت پشتیبان</button><label class="btn">بازگردانی از پشتیبان<input type="file" id="backup-file" hidden></label></div></div>`;
+     <div class="row"><button class="btn" data-act="backup">دریافت پشتیبان</button><label class="btn">باز کردن فایل (پشتیبان یا فهرست گروه)<input type="file" id="backup-file" hidden></label></div></div>`;
   const mine = r ? `<div class="card"><h2>گروه من</h2><p class="small muted" style="margin:0">اگر سرگروه هستید، گروه خودتان را انتخاب کنید تا روز پایش، پیامک و ارسال گزارش فقط روی نوبت‌های گروه شما باشد. ادمین می‌تواند «همه‌ی گروه‌ها» را نگه دارد.</p>
      <select id="my-group" class="inp"><option value="">همه‌ی گروه‌ها (ادمین)</option>${r.groups.map(g => `<option value="${g.no}" ${+S.settings.myGroup === g.no ? 'selected' : ''}>${g.name}${g.leader ? ' · ' + esc(g.leader) : ''}</option>`).join('')}</select></div>` : '';
   if (isSup()) {
@@ -1409,6 +1410,8 @@ function diffHtml(d) {
 /* ---------- add / remove people in a group (the leader for their own group, the admin for any) ---------- */
 function recomputeQuota(R) {
   const quotaBy = {}, quota = {};
+  // a leader's phone holds one group: keep the known needs of the others
+  for (const [k, c] of Object.entries(R.quotaBy || {})) if (!R.groups.some(x => x.no === parseInt(k, 10))) { quotaBy[k] = c; for (const [reg, n] of Object.entries(c)) quota[reg] = Math.max(quota[reg] || 0, n); }
   for (const grp of R.groups) for (const col of [1, 2]) {
     const c = {};
     for (const r of grp.rows) { const reg = r['r' + col] ?? R.people[r['c' + col]]?.region; if (reg != null) c[reg] = (c[reg] || 0) + 1; }
@@ -1494,6 +1497,50 @@ function planTransfer(R, e) {
   row['c' + col] = id; row['r' + col] = region;
   recomputeQuota(R);
   return { ok: true, pid: id };
+}
+/* a group-list file replaces the people of ONE group and nothing else. The same file works on the admin's phone and on that group's leader phone. */
+function planGroupList(R, j) {
+  const grp = R.groups.find(x => x.no === +j.group);
+  if (!grp) throw new Error(`${GROUP_LABEL(+j.group)} در این گوشی نیست.`);
+  if (!Array.isArray(j.rows) || !j.rows.length) throw new Error('فهرست گروه در فایل نیست.');
+  const old = Object.values(R.people).filter(p => !p.archived && p.group === grp.no), used = new Set(), res = { added: [], removed: [], kept: 0 };
+  const rows = j.rows.map(() => ({ c1: null, c2: null, r1: null, r2: null })), cells = [];
+  j.rows.forEach((x, i) => [1, 2].forEach(c => { const e = x['c' + c]; if (!e) return; rows[i]['r' + c] = numOr(e.region); if (fa(e.name)) cells.push({ e, i, c }); }));
+  // people already in the group keep their record (and history): first those staying in the same column, then those who changed column
+  const same = (p, e) => { const ph = normPhone(e.phone); return ph.ok && p.phoneOk ? p.phone === ph.phone : fa(p.name) === fa(e.name); };
+  for (const pass of [1, 2]) for (const x of cells) { if (x.p) continue; const p = old.find(p => !used.has(p.id) && same(p, x.e) && (pass === 2 || p.col === x.c)); if (p) { x.p = p; used.add(p.id); } }
+  for (const { e, i, c, p } of cells) {
+    const ph = normPhone(e.phone), info = { name: fa(e.name), phone: ph.phone, phoneOk: ph.ok, home: numOr(e.home), gas: numOr(e.gas), region: numOr(e.region), group: grp.no, col: c };
+    let id;
+    if (p) { id = p.id; Object.assign(p, info); res.kept++; }
+    else {
+      id = ph.ok ? ph.phone : 'n:' + info.name;
+      if (R.people[id]) { id += '@' + grp.no + '.' + c; while (R.people[id]) id += '+'; }
+      R.people[id] = { id, ...info, since: j.since || undefined }; res.added.push(info.name);
+    }
+    rows[i]['c' + c] = id;
+  }
+  for (const p of old) if (!used.has(p.id)) { p.archived = true; p.removedAt = Date.now(); res.removed.push(p.name); }
+  grp.rows = rows; if (j.leader) grp.leader = j.leader;
+  recomputeQuota(R);
+  return res;
+}
+async function applyGroupList(j) {
+  const g = +j.group, lg = +S.settings.lockedGroup || 0;
+  if (isSup()) throw new Error('نسخه‌ی ناظر فقط مشاهده می‌کند.');
+  if (!S.roster) throw new Error('اول فایل سرگروه را که ادمین می‌فرستد باز کنید.');
+  if (lg && lg !== g) throw new Error(`این فایل برای ${GROUP_LABEL(g)} است و این گوشی مخصوص ${GROUP_LABEL(lg)} است.`);
+  if ((S.settings.listAt?.[g] || 0) >= j.at) throw new Error('این فایل قبلاً وارد شده است.');
+  const next = JSON.parse(JSON.stringify(S.roster)), res = planGroupList(next, j);
+  await Store.setDoc('roster', 'main', next); S.roster = next;
+  // the new list settles every earlier add / remove of this group
+  const keep = { listAt: { ...(S.settings.listAt || {}), [g]: j.at } };
+  if (lg) keep.rosterEdits = (S.settings.rosterEdits || []).filter(e => (e.at || 0) > j.at);
+  await saveSettings(keep); recalc(); await syncDays(g);
+  if (!lg) schedulePublish();
+  S.edGroup = g;
+  toast(`فهرست ${GROUP_LABEL(g)} به‌روز شد: ${fd(res.added.length)} نفر جدید، ${fd(res.removed.length)} نفر خارج شد.`);
+  return res;
 }
 // a day that is already stored keeps its own list; bring today's and later stored days in line with the edited roster.
 // Only people without a status are touched: went / absent and substitutes stay as recorded.
@@ -2140,6 +2187,7 @@ document.addEventListener('change', async e => {
       const j = JSON.parse(await t.files[0].text());
       if (j.app === 'paiesh' && j.kind === 'leader-pack') { if (isSup()) throw new Error('این گوشی نسخه‌ی ناظر است.'); await applyLeaderPack(j); t.value = ''; return render(); }
       if (j.app === 'paiesh' && j.kind === 'supervisor-pack') { await applySupervisorPack(j); t.value = ''; return render(); }
+      if (j.app === 'paiesh' && j.kind === 'group-list') { await applyGroupList(j); t.value = ''; return render(); }
       if (isSup() && j.kind !== 'supervisor-pack') throw new Error('روی نسخه‌ی ناظر فقط فایل ناظر قابل بازگردانی است.');
       if (j.app === 'paiesh' && j.kind === 'group-report') throw new Error('این فایل گزارش سرگروه است؛ آن را در برگه‌ی «گزارش»، بخش «دریافت گزارش سرگروه‌ها» وارد کنید.');
       if (j.app !== 'paiesh' || !j.roster) throw new Error('این فایل پشتیبان پایش نیست.');
